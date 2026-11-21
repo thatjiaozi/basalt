@@ -132,6 +132,49 @@ class TextPrompt(unittest.TestCase):
             primed(failing(), PromptText(ByteTokenizer(), "hi"))
         self.assertIs(primed(iter(()), [1, 2]).__class__, iter(()).__class__)
 
+    def test_text_prompt_thinking_budget_keeps_full_max_new_and_avoids_midflight_shrink(self):
+        from serve.service import Service
+        from serve.models.qwen import Qwen
+
+        tok = ByteTokenizer()
+        calls = []
+
+        class FakeTextEngine:
+            max_context = 131072
+            takes_text = True
+            last = None
+            batch = 0
+
+            def alive(self):
+                return True
+
+            def generate(self, prompt, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None):
+                calls.append((isinstance(prompt, PromptText), max_new))
+                if isinstance(prompt, PromptText):
+                    # Mirror C++ GENT echoing PT <n> <cap>
+                    prompt.set_counted(100, max_new)
+                    yield None
+                    for i in range(max_new):
+                        yield ord("a")
+                else:
+                    for ch in "answer":
+                        yield ord(ch)
+
+        svc = Service(FakeTextEngine(), tok, None, "qwen", dialect=Qwen())
+        svc.reasoning_budget_tokens = 200
+        prompt = PromptText(tok, "hi", clip=False)
+        events = list(svc.run(prompt, True, [], 1000, {"reasoning_budget_tokens": 200}, threading.Event()))
+        # Pass 1 must ask the engine for the full 200-token thinking budget (not shrunk to 150 by answer-room on 200),
+        # and pass 2 must retain the remaining 1000 - 200 - len(close) answer capacity (not 0).
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], (True, 200))
+        self.assertGreater(calls[1][1], 700)
+        self.assertEqual(prompt.max_new, 1000)
+        thought = "".join(ev.text for kind, ev in events if kind == "event" and ev.kind == "reasoning")
+        answer = "".join(ev.text for kind, ev in events if kind == "event" and ev.kind == "content")
+        self.assertEqual(thought.rstrip("\n"), "a" * 200)
+        self.assertEqual(answer, "answer")
+
 
 if __name__ == "__main__":
     unittest.main()

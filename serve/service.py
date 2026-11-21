@@ -1372,8 +1372,9 @@ class Service:
                     run_id, run_n = None, 0             # the token the thinking is repeating, and how often in a row
                     for ev in opening:
                         yield "event", ev
+                    max_new_settled = not isinstance(ids, PromptText)
                     while True:
-                        if isinstance(ids, PromptText) and ids.max_new:
+                        if isinstance(ids, PromptText) and ids.max_new and max_new_settled:
                             max_new = ids.max_new       # settled by the engine at PT (a clipped cap)
                         # answer now stops the engine at its own pace: the tokens it still writes are kept, so the
                         # next pass extends exactly what it holds and reads only the close
@@ -1382,7 +1383,7 @@ class Service:
                         # A thinking budget caps the pass itself, so the engine stops on the budget's token and holds
                         # exactly what was kept: the next pass extends its live state instead of reading the overshoot
                         # again through the prompt path (which rounds differently from decoding).
-                        if thinking and not budget_ready and not isinstance(ids, PromptText):
+                        if thinking and not budget_ready and (not isinstance(ids, PromptText) or not ids.clip):
                             budget = self.answer_budget(budget_req, max_new, budget)
                             budget_ready = True
                         cap = max_new - n
@@ -1405,8 +1406,18 @@ class Service:
                             last_out = time.monotonic()
                             for t in gen:
                                 # The engine settles a text prompt's output cap before its first token.
-                                if isinstance(ids, PromptText) and ids.max_new:
-                                    max_new = ids.max_new
+                                # When this pass was capped to the thinking budget, PT echoes `cap` (not the full
+                                # request max_new), so settle the full request cap against max_context instead of
+                                # overwriting max_new with the thinking budget.
+                                if isinstance(ids, PromptText) and ids.n is not None and not max_new_settled:
+                                    if capped:
+                                        if self.engine.max_context > 0:
+                                            max_new = ids.settle(ids.n, max_new, self.engine.max_context)
+                                        else:
+                                            ids.max_new = max_new
+                                    elif ids.max_new:
+                                        max_new = ids.max_new
+                                    max_new_settled = True
                                 if thinking and not budget_ready and (not isinstance(ids, PromptText) or ids.n is not None):
                                     budget = self.answer_budget(budget_req, max_new, budget)
                                     budget_ready = True
