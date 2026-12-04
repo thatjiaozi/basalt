@@ -99,9 +99,13 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         vram_ += dense_size;
         dense_bytes_ = dense_size;
     }
-    // ---- the routed experts, one Q2_0 blob each
+    // ---- the routed experts, one Q2_0 blob each (derived from mtp/experts section size)
     {
-        const uint64_t bytes = (uint64_t) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
+        const uint64_t blob = basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
+        n_mtp_expert_ = files.experts.exists() && blob > 0 && files.experts.size() >= blob
+                            ? (int64_t) (files.experts.size() / blob)
+                            : g.n_expert;
+        const uint64_t bytes = (uint64_t) n_mtp_expert_ * blob;
         if (files.experts.empty() || !files.experts.exists() || files.experts.size() < bytes) {
             err = "mtp: " + files.experts.path + " is missing or shorter than the draft layer's experts";
             return false;
@@ -260,7 +264,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
         attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
         attn_scratch_ = b.take<float>((uint64_t) attn_scratch_floats_);   // the full layer runs one row at a time
-        logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
+        logits_ = b.take<float>(T * (uint64_t) n_mtp_expert_); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); y_ = b.take<float>(T * N);
         sample_ = b.take<float>(T * N);
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
@@ -337,9 +341,9 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         cudaMemset(gstamp_, 0, 16);
     const double files_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_files).count();
     basalt::log::info("basalt mtp", "draft layer loaded, %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in %.2f s (%.0f MiB/s)",
-                 (double) vram_ / 1048576.0, (double) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff) / 1048576.0,
+                 (double) vram_ / 1048576.0, (double) n_mtp_expert_ * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff) / 1048576.0,
                  (double) tensors_.back().off / 1048576.0, files_s,
-                 files_s > 0 ? ((double) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff) + (double) tensors_.back().off) /
+                 files_s > 0 ? ((double) n_mtp_expert_ * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff) + (double) tensors_.back().off) /
                                    1048576.0 / files_s : 0.0);
     return true;
 }

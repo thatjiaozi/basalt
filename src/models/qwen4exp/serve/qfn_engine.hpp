@@ -270,6 +270,9 @@ private:
     // --expert-profile-save: what the adaptive tier learned, kept across restarts (opt-in; off: `heat` stays empty
     // and nothing below runs).  It needs the adaptive tier's counts and the residency table.
     std::vector<double> heat{};
+    std::vector<uint64_t> stats_prefill{};
+    uint64_t stats_prefill_tokens = 0;
+    uint64_t stats_requests = 0;
     Clock::time_point profile_saved_at{};
     cudaStream_t adapt_stream{};
     // swaps in flight - (residency index, slot) admitted when adapt_ev has completed
@@ -449,6 +452,8 @@ private:
     bool xq_advance(bool wait);
     bool xq_drain();
     void save_profile(const char* why);
+    void load_route_stats();
+    void save_route_stats(const char* why);
     void make_view(basalt::core::SessionState& v, int b, size_t stage = 0);
     int32_t loan_plan(int64_t live, int64_t& chunk);
     void relend();

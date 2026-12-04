@@ -837,7 +837,7 @@ __device__ void hc_router_rows(const HcFusedArgs& a, const uint16_t* wsm, int e0
                 const float sum = warp_sum16_ftz(v, lane);
                 const int m = r * 16 + (lane >> 1), e = m / TG, q = m - e * TG;
                 if ((lane & 1) == 0 && m < NV && e < ne && k0 + q < T) {
-                    a.logits[(size_t) (k0 + q) * NE + e0 + e] = sum;
+                    a.logits[(size_t) (k0 + q) * a.n_expert + e0 + e] = sum;
                     st_tagged(lg64 + (size_t) (k0 + q) * NE + e0 + e, sum, tag);
                 } else if ((lane & 1) == 0 && m < NV && e == ne && sh && k0 + q < T) {
                     a.gate_sh[k0 + q] = __fdividef(1.0f, 1.0f + __expf(-sum));
@@ -855,18 +855,25 @@ __device__ void hc_router_rows(const HcFusedArgs& a, const uint16_t* wsm, int e0
 // `tg` non-null: the logits come as tagged data (settled on `tag`) instead of plain floats from `logits`.
 template <bool DBG>
 __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int lane, uint32_t* cand,
-                         unsigned long long* dbg, int b, const unsigned long long* tg, unsigned tag) {
+                         unsigned long long* dbg, int b, const unsigned long long* tg, unsigned tag, int n_expert) {
     float values[16];
     if (tg != nullptr) {
         unsigned long long w[16];
+        const unsigned long long neg_inf_tagged = ((unsigned long long) tag << 32) | 0xff800000ull;
 #pragma unroll
-        for (int i = 0; i < 16; ++i) w[i] = ld_tagged_raw(tg + lane + i * 32);
+        for (int i = 0; i < 16; ++i) {
+            const int e = lane + i * 32;
+            w[i] = e < n_expert ? ld_tagged_raw(tg + e) : neg_inf_tagged;
+        }
         tagged_settle(w, tag, [&](int i) { return tg + lane + i * 32; });
 #pragma unroll
         for (int i = 0; i < 16; ++i) values[i] = __uint_as_float((unsigned) w[i]);
     } else {
 #pragma unroll
-        for (int i = 0; i < 16; ++i) values[i] = __ldcg(logits + lane + i * 32);
+        for (int i = 0; i < 16; ++i) {
+            const int e = lane + i * 32;
+            values[i] = e < n_expert ? __ldcg(logits + e) : -INFINITY;
+        }
     }
     float maximum = -INFINITY;
 #pragma unroll
@@ -883,6 +890,7 @@ __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int 
     for (int i = 0; i < 16; ++i) {
         values[i] = mul_ftz(values[i], reciprocal);
         if (isnan(values[i])) values[i] = -FLT_MAX;
+        if (lane + i * 32 >= n_expert) values[i] = -INFINITY;
     }
     stamp<DBG>(dbg, b, 12, lane);
     // (v, e) before (v', e') when v > v' or (v == v' and e < e')
@@ -959,8 +967,8 @@ __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int 
 template <bool DBG>
 __device__ __noinline__ void hc_top10_item(const float* logits, int32_t* ids, float* weights, int lane, uint32_t* cand,
                                            unsigned long long* dbg, int b, const unsigned long long* tg,
-                                           unsigned tag) {
-    hc_top10<DBG>(logits, ids, weights, lane, cand, dbg, b, tg, tag);
+                                           unsigned tag, int n_expert) {
+    hc_top10<DBG>(logits, ids, weights, lane, cand, dbg, b, tg, tag, n_expert);
 }
 
 // ---------------------------------------------------------------- the kernel
@@ -1086,34 +1094,39 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
                 if (warp >= 1 && warp <= 3)
                     hc_top10_item<DBG>(L.t10_dummy, reinterpret_cast<int32_t*>(L.t10_scratch + (size_t) b * 2 * KT),
                                        L.t10_scratch + (size_t) b * 2 * KT + KT, tid & 31,
-                                       reinterpret_cast<uint32_t*>(smem) + (warp - 1) * CAND_WORDS, nullptr, b, nullptr, 0);
+                                       reinterpret_cast<uint32_t*>(smem) + (warp - 1) * CAND_WORDS, nullptr, b, nullptr, 0, NE);
                 __syncthreads();
             }
             stamp<DBG>(dbg, b, 8, tid);
             const int k = tid >> 5;
             uint32_t* cand = reinterpret_cast<uint32_t*>(smem) + k * CAND_WORDS;
             if (k < T)
-                hc_top10_item<DBG>(a.logits + (size_t) k * NE, a.ids + (size_t) k * KT, a.weights + (size_t) k * KT, tid & 31,
-                                   cand, tid < 32 ? dbg : nullptr, b, L.lg64 + (size_t) k * NE, tag);
+                hc_top10_item<DBG>(a.logits + (size_t) k * a.n_expert, a.ids + (size_t) k * KT, a.weights + (size_t) k * KT, tid & 31,
+                                   cand, tid < 32 ? dbg : nullptr, b, L.lg64 + (size_t) k * NE, tag, a.n_expert);
             if (a.pub_ctr != nullptr) cta_signal(a.pub_ctr + 1, tid);   // the ids are out
             __syncthreads();
             stamp<DBG>(dbg, b, 6, tid);
         } else {
-            const int r = item - it.rt, e0 = r * NE / NRT, e1 = (r + 1) * NE / NRT;
+            const int ne_tot = a.n_expert;
+            const int r = item - it.rt, e0 = r * ne_tot / NRT, e1 = (r + 1) * ne_tot / NRT;
             const bool sh = r == 0 && a.w_gate_sh != nullptr;   // item 0's spare row: the shared expert's gate input
             char* const rt_p = smem + RT_MAX_ROWS * N * 2;
-            if (tid == 0) {   // the rows into shared memory while the up slices run
-                const unsigned bytes = (unsigned) (e1 - e0) * N * 2;
-                mbar_expect_tx(&bars[1], bytes + (sh ? N * 2 : 0));
-                bulk_g2s(smem, a.w_router + (size_t) e0 * N, bytes, &bars[1]);
+            const unsigned bytes = (unsigned) (e1 - e0) * N * 2;
+            const unsigned tx_bytes = bytes + (sh ? N * 2 : 0);
+            if (tid == 0 && tx_bytes > 0) {   // the rows into shared memory while the up slices run
+                mbar_expect_tx(&bars[1], tx_bytes);
+                if (bytes > 0) bulk_g2s(smem, a.w_router + (size_t) e0 * N, bytes, &bars[1]);
                 if (sh) bulk_g2s(smem + bytes, a.w_gate_sh, N * 2, &bars[1]);
             }
             cta_wait(&sy->up.v, (unsigned) it.nu, tid, false);
-            mbar_wait(&bars[1], rt_ph);
-            rt_ph ^= 1u;
+            if (tx_bytes > 0) {
+                mbar_wait(&bars[1], rt_ph);
+                rt_ph ^= 1u;
+            }
             stamp<DBG>(dbg, b, 4, tid);
-            hc_router_rows<T>(a, reinterpret_cast<const uint16_t*>(smem), e0, e1, tid, reinterpret_cast<float*>(rt_p), L.lg64,
-                              tag, sh);
+            if (tx_bytes > 0)
+                hc_router_rows<T>(a, reinterpret_cast<const uint16_t*>(smem), e0, e1, tid, reinterpret_cast<float*>(rt_p), L.lg64,
+                                  tag, sh);
             stamp<DBG>(dbg, b, 5, tid);
             const int nq = T * (N / 32), q0 = r * nq / NRT, q1 = (r + 1) * nq / NRT;
             if (a.xq != nullptr) {   // the item's share of mixed's q8_1 blocks, while the top-10 runs
@@ -1513,7 +1526,8 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream, bool chain = 
     const DevInfo& d = dev_info();
     if (!d.ok || a.T < 1 || a.T > MAXT || !a.R || !a.R_out || !a.w_norm || !a.w_down || !a.w_up || !a.lo || !a.rs ||
         !a.mixed || !a.xn || (a.w_inject && !a.inject_out) || (a.apply && (!a.bo_prev || !a.inj_prev)) ||
-        (a.w_router && (!a.logits || !a.ids || !a.weights)) || (a.apply && a.inj_prev == a.inject_out) ||
+        (a.w_router && (a.n_expert < 32 || a.n_expert > NE || !a.logits || !a.ids || !a.weights)) ||
+        (a.apply && a.inj_prev == a.inject_out) ||
         (a.pub_ctr && (!a.w_router || !a.xq)) ||
         (a.w_gate_sh && (!a.w_router || !a.gate_sh || (reinterpret_cast<uintptr_t>(a.w_gate_sh) & 15u) != 0)) ||
         (a.xq_sh && !a.w_router)) {
@@ -1618,7 +1632,7 @@ void HC_FUSED_READ(const HcFusedArgs& a, void* stream) {
         at(b.inject_out, (size_t) HC);
         at(b.mixed, (size_t) N);
         at(b.xn, (size_t) D);
-        at(b.logits, (size_t) NE);
+        at(b.logits, (size_t) a.n_expert);
         at(b.ids, (size_t) KT);
         at(b.weights, (size_t) KT);
         at(b.gate_sh, (size_t) 1);

@@ -51,7 +51,11 @@ bool MtpDrafter::plan_bytes(const MtpFiles& files, const ModelGeometry& g, uint6
         }
         dense = kept;
     }
-    out = dense + (uint64_t) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
+    const uint64_t blob = basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
+    const uint64_t n_exp = files.experts.exists() && blob > 0 && files.experts.size() >= blob
+                               ? files.experts.size() / blob
+                               : (uint64_t) g.n_expert;
+    out = dense + n_exp * blob;
     return true;
 }
 

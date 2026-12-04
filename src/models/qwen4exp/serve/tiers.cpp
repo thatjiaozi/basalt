@@ -636,8 +636,19 @@ int QfnEngine::init_tiers() {
         if (drive.d.usage.empty() || host_res.empty())
             basalt::log::warn("basalt serve", "--expert-profile-save needs the adaptive tier (--adapt-every and "
                                  "--adapt-swaps above 0) and an expert profile: nothing will be saved");
-        else
-            heat.assign(drive.d.usage.size(), 0.0);
+        else {
+            const size_t n_pairs = drive.d.usage.size();
+            heat.assign(n_pairs, 0.0);
+            drive.d.stats_decode.assign(n_pairs, 0);
+            drive.d.stats_decode_top1.assign(n_pairs, 0);
+            drive.d.stats_decode_top3.assign(n_pairs, 0);
+            drive.d.stats_decode_inv_rank.assign(n_pairs, 0.0);
+            drive.d.stats_decode_tokens = 0;
+            stats_prefill.assign(n_pairs, 0);
+            stats_prefill_tokens = 0;
+            stats_requests = 0;
+            load_route_stats();
+        }
     }
     profile_saved_at = Clock::now();
     adapt_stream = nullptr;

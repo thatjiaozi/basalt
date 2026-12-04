@@ -42,8 +42,9 @@ struct HcFusedArgs {
     float* inject_out = nullptr;        ///< [T][hc] (when w_inject)
     float* mixed = nullptr;             ///< [T][n_embd]
     float* xn = nullptr;                ///< scratch [T][hc * n_embd]
-    const uint16_t* w_router = nullptr; ///< bf16 [512][n_embd], or null (no router)
-    float* logits = nullptr;            ///< [T][512]
+    const uint16_t* w_router = nullptr; ///< bf16 [n_expert][n_embd], or null (no router)
+    int n_expert = 512;                 ///< router rows (32..512)
+    float* logits = nullptr;            ///< [T][n_expert]
     int32_t* ids = nullptr;             ///< [T][10]
     float* weights = nullptr;           ///< [T][10]
     /// mixed's q8_1 rows (36-byte blocks, [T][n_embd / 32]), or null: written by the router items, or without a

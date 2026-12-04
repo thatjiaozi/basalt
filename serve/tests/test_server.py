@@ -3222,6 +3222,40 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(self.engine.caps[0], len(ThinkingEngine.THOUGHT) + 5)
         self.assertEqual(b["choices"][0]["finish_reason"], "stop")
 
+    def test_text_prompt_thinking_budget_preserves_max_tokens(self):
+        """With PromptText (text_prompt=1), the reasoning-budget pass cap must not overwrite the request's max_tokens."""
+        from serve.prompt import PromptText
+
+        class TextThinkingEngine(ThinkingEngine):
+            def __init__(self, tok):
+                super().__init__(tok)
+                self.info = {"text_prompt": 1}
+
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None):
+                if isinstance(ids, PromptText):
+                    ids, max_new = ids.resolve(int(max_new), self.max_context)
+                yield from super().generate(ids, max_new, sampling, cancel, embeddings=embeddings, session=session)
+
+        # Case 1: thinking finishes before budget, answer extends past the first pass's reasoning-budget cap
+        self.engine = TextThinkingEngine(self.tok)
+        self.svc.engine = self.engine
+        code, b = self.openai(max_tokens=800, reasoning_budget_tokens=len(ThinkingEngine.THOUGHT) + 5)
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        self.assertEqual(b["choices"][0]["finish_reason"], "stop")
+        self.assertEqual((msg["reasoning_content"], msg["content"]), (ThinkingEngine.THOUGHT, ThinkingEngine.ANSWER))
+        self.assertEqual(self.engine.caps[0], len(ThinkingEngine.THOUGHT) + 5)
+
+        # Case 2: thinking hits budget and wraps up, still leaving full max_tokens room for the answer
+        self.engine = TextThinkingEngine(self.tok)
+        self.svc.engine = self.engine
+        code, b = self.openai(max_tokens=800, reasoning_budget_tokens=20)
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        self.assertEqual(b["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(msg["content"], ThinkingEngine.ANSWER)
+        self.assertEqual(len(self.engine.prompts), 2)
+
     def test_a_token_repeated_in_the_thinking_ends_it(self):
         """256 of one token in a row inside the thinking: the thinking is ended and the model answers."""
         from serve.service import REASONING_CLOSE
@@ -3244,6 +3278,22 @@ class ThinkingBudget(unittest.TestCase):
         msg = b["choices"][0]["message"]
         self.assertEqual((msg["reasoning_content"], msg["content"]), (self.engine.THOUGHT, "0" * 600))
         self.assertEqual(len(self.engine.prompts), 1)
+
+    def test_a_short_phrase_cycle_in_the_thinking_ends_it(self):
+        """Multi-token cycles like 'Hmm?\\n\\n' repeated across >=256 tokens end thinking and let the model answer."""
+        from serve.service import REASONING_CLOSE
+        # Under ByteTokenizer, "Hmm?\n\n" is 6 tokens; 43 * 6 = 258 >= 256 tokens.
+        self.engine.THOUGHT = "Checking NBL offsets. " + "Hmm?\n\n" * 70
+        self.engine.ANSWER = "Resolved."
+        code, b = self.openai(max_tokens=2000)
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        self.assertEqual(msg["content"], "Resolved.")
+        self.assertEqual(b["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(
+            msg["reasoning_content"],
+            "Checking NBL offsets. " + "Hmm?\n\n" * 43 + REASONING_CLOSE.split("</think>")[0],
+        )
 
     def test_the_loop_safeguard_can_be_turned_off(self):
         self.svc.thinking_loop_tokens = 0
@@ -3974,6 +4024,13 @@ class LostStep(unittest.TestCase):
 
     def test_stop_never_acknowledged(self):
         self.run_mode("stop", stream=False)
+
+    def test_phrase_loop_guard_toggle(self):
+        cycle = [101, 202, 303] * 40
+        with mock.patch.dict(os.environ, {"BASALT_PHRASE_LOOP_GUARD": "1"}):
+            self.assertTrue(service_module._has_thinking_cycle(cycle, 64))
+        with mock.patch.dict(os.environ, {"BASALT_PHRASE_LOOP_GUARD": "0"}):
+            self.assertFalse(service_module._has_thinking_cycle(cycle, 64))
 
 
 class TemplateAndCollectEdgeCases(unittest.TestCase):

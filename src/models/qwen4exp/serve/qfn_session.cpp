@@ -333,8 +333,15 @@ void QfnSession::end_prompt() {
     if (!e_.drive.d.usage.empty() && e_.stages.empty()) {
         std::vector<uint32_t> hist;
         int64_t hist_tokens = 0;
-        if (e_.sp.route_hist_take(hist, hist_tokens) && e_.slots_running_ <= 1)
-            seed_usage_from_prompt(e_.drive.d.usage, hist, hist_tokens, e_.host_res, e_.g.n_expert, e_.peer);
+        if (e_.sp.route_hist_take(hist, hist_tokens)) {
+            if (!e_.stats_prefill.empty() && e_.stats_prefill.size() == hist.size()) {
+                for (size_t i = 0; i < hist.size(); ++i) e_.stats_prefill[i] += (uint64_t) hist[i];
+                e_.stats_prefill_tokens += (uint64_t) hist_tokens;
+                ++e_.stats_requests;
+            }
+            if (e_.slots_running_ <= 1)
+                seed_usage_from_prompt(e_.drive.d.usage, hist, hist_tokens, e_.host_res, e_.g.n_expert, e_.peer);
+        }
     }
 }
 

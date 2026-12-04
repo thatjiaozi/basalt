@@ -121,6 +121,12 @@ struct ExpertDispatch {
     /// Decayed routing counts per (layer, expert) during decode (sized by the caller; empty = off), which the driver
     /// uses to swap the most-routed missing experts into the VRAM tier between rounds.
     std::vector<float> usage;
+    /// Exact un-decayed decode routing statistics per (layer, expert), enabled alongside --expert-profile-save.
+    std::vector<uint64_t> stats_decode;
+    std::vector<uint64_t> stats_decode_top1;
+    std::vector<uint64_t> stats_decode_top3;
+    std::vector<double> stats_decode_inv_rank;
+    uint64_t stats_decode_tokens = 0;
     int64_t multi_misses = 0;      ///< distinct (layer, expert) pairs the CPU computed in verify windows
     int64_t multi_entries = 0;     ///< routed (token, expert) entries the CPU served in verify windows
     /// Multi-GPU: the second GPU's tier.  Its experts are computed there instead of on the CPU (kind 2).

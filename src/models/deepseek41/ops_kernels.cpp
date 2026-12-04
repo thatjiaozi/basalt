@@ -945,6 +945,7 @@ public:
             }
         }
         core::ExpertTier::Lookup lk;
+        tier_->note_decode_routing(tl, h_ids_, T, K);
         if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
         const int n_fetched = tier_->fetch_rows(tl, lk, start);
         // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
@@ -1085,6 +1086,7 @@ public:
         if (shared_out) await_ids(st, K);
         else cudaStreamSynchronize(st);
         core::ExpertTier::Lookup lk;
+        tier_->note_decode_routing(tl, h_ids_, 1, K);
         if (!tier_->lookup(tl, h_ids_, K, lk, err)) return false;
         const int n_fetched = tier_->fetch(tl, lk);
         // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the

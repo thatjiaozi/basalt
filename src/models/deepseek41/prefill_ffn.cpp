@@ -249,6 +249,7 @@ public:
             cudaStreamSynchronize(st);
             basalt::core::device_copy(h_ids_, ids, (size_t) T * K * 4, cudaMemcpyDeviceToHost);
         }
+        if (tier_) tier_->note_prefill_routing(il - tier_lo_, h_ids_, T, K);
         const int buf = il & 1;
         cudaEventSynchronize(h_done_[buf]);
         int32_t* const map_h = h_map_[buf];
@@ -877,6 +878,7 @@ private:
             cudaStreamSynchronize(st);
             basalt::core::device_copy(h_ids_, ids, (size_t) T * K * 4, cudaMemcpyDeviceToHost);
         }
+        if (tier_) tier_->note_prefill_routing(il - tier_lo_, h_ids_, T, K);
         const int buf = il & 1;
         cudaEventSynchronize(h_done_[buf]);
         int32_t* const map_h = h_map_[buf];

@@ -42,14 +42,17 @@ __device__ __forceinline__ float warp_max(float value) {
     for (int mask = 16; mask; mask >>= 1) value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, mask, 32));
     return value;
 }
-// REG = experts / 32 (16: 512 experts, 8: 256), KT = experts picked
+// REG = ceil(n_expert / 32) (16: <=512 experts, 8: <=256), KT = experts picked
 // one token's selection by one warp (`lane` its lane)
 template <int REG, int KT, bool NORM>
 __device__ __forceinline__ void route_row(const float* __restrict__ logits, int32_t* __restrict__ ids,
-                                          float* __restrict__ weights, int lane) {
+                                          float* __restrict__ weights, int lane, int n_expert) {
     float values[REG];
 #pragma unroll
-    for (int i = 0; i < REG; ++i) values[i] = logits[lane + i * 32];
+    for (int i = 0; i < REG; ++i) {
+        const int e = lane + i * 32;
+        values[i] = e < n_expert ? logits[e] : -INFINITY;
+    }
     __syncwarp();
     float maximum = -INFINITY;
 #pragma unroll
@@ -66,6 +69,7 @@ __device__ __forceinline__ void route_row(const float* __restrict__ logits, int3
     for (int i = 0; i < REG; ++i) {
         values[i] *= reciprocal;
         if (__isnanf(values[i])) values[i] = -FLT_MAX;
+        if (lane + i * 32 >= n_expert) values[i] = -INFINITY;
     }
     float selected = 0.0f, selected_sum = 0.0f;
     for (int rank = 0; rank < KT; ++rank) {
@@ -97,24 +101,24 @@ __device__ __forceinline__ void route_row(const float* __restrict__ logits, int3
 template <int REG, int KT, bool NORM>
 __launch_bounds__(256, 1)
 __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ ids,
-                      float* __restrict__ weights) {
+                      float* __restrict__ weights, int n_expert) {
     pdl_wait();
     // Preserve the pinned 32x8 block geometry; only row zero is active here.
     // blockIdx.x = the token (a multi-token launch; 0 for the single one)
     if (threadIdx.y != 0) return;
-    route_row<REG, KT, NORM>(logits + (size_t) blockIdx.x * (REG * 32), ids + (size_t) blockIdx.x * KT,
-                             weights + (size_t) blockIdx.x * KT, threadIdx.x);
+    route_row<REG, KT, NORM>(logits + (size_t) blockIdx.x * n_expert, ids + (size_t) blockIdx.x * KT,
+                             weights + (size_t) blockIdx.x * KT, threadIdx.x, n_expert);
 }
 // The window's rows routed by the warps of one block (warp w takes rows w, w + 32, ...), then the block plans them
 // (resident_plan's kernel, the same plan): one launch where there were two
 template <int REG, int KT, bool NORM>
 __launch_bounds__(kResidentPlanMax, 1)
 __global__ void route_plan(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
-                           int n_tok, ResidentPlanArgs p) {
+                           int n_tok, int n_expert, ResidentPlanArgs p) {
     pdl_wait();
     for (int t = (int) threadIdx.y; t < n_tok; t += (int) blockDim.y)
-        route_row<REG, KT, NORM>(logits + (size_t) t * (REG * 32), ids + (size_t) t * KT, weights + (size_t) t * KT,
-                                 threadIdx.x);
+        route_row<REG, KT, NORM>(logits + (size_t) t * n_expert, ids + (size_t) t * KT, weights + (size_t) t * KT,
+                                 threadIdx.x, n_expert);
     __syncthreads();   // the ids the block wrote, read back by other threads of the block
     resident_plan_block((int) (threadIdx.y * blockDim.x + threadIdx.x), ids, n_tok * KT, KT, p.res, p.n_expert,
                         p.cache_base, p.slot_off, p.blob, p.plan, p.capx, nullptr, 0, p.plan_err);
@@ -220,21 +224,27 @@ bool overlap(const void* a, size_t an, const void* b, size_t bn) {
     return ap < bp + bn && bp < ap + an;
 }
 // the kernel for (experts, picks, normalised); null when it is not built
-using RouteFn = void (*)(const float*, int32_t*, float*);
+using RouteFn = void (*)(const float*, int32_t*, float*, int);
 RouteFn route_fn(int n_expert, int k, bool norm) {
-    if (n_expert == 512 && k == 10) return norm ? route<16, 10, true> : route<16, 10, false>;
-    if (n_expert == 256 && k == 8) return norm ? route<8, 8, true> : route<8, 8, false>;
-    if (n_expert == 512 && k == 8) return norm ? route<16, 8, true> : route<16, 8, false>;
-    if (n_expert == 256 && k == 10) return norm ? route<8, 10, true> : route<8, 10, false>;
-    return nullptr;
+    if (k != 8 && k != 10) return nullptr;
+    if (n_expert < k || n_expert > 512) return nullptr;
+    if (n_expert <= 256) {
+        if (k == 10) return norm ? route<8, 10, true> : route<8, 10, false>;
+        return norm ? route<8, 8, true> : route<8, 8, false>;
+    }
+    if (k == 10) return norm ? route<16, 10, true> : route<16, 10, false>;
+    return norm ? route<16, 8, true> : route<16, 8, false>;
 }
-using RoutePlanFn = void (*)(const float*, int32_t*, float*, int, ResidentPlanArgs);
+using RoutePlanFn = void (*)(const float*, int32_t*, float*, int, int, ResidentPlanArgs);
 RoutePlanFn route_plan_fn(int n_expert, int k, bool norm) {
-    if (n_expert == 512 && k == 10) return norm ? route_plan<16, 10, true> : route_plan<16, 10, false>;
-    if (n_expert == 256 && k == 8) return norm ? route_plan<8, 8, true> : route_plan<8, 8, false>;
-    if (n_expert == 512 && k == 8) return norm ? route_plan<16, 8, true> : route_plan<16, 8, false>;
-    if (n_expert == 256 && k == 10) return norm ? route_plan<8, 10, true> : route_plan<8, 10, false>;
-    return nullptr;
+    if (k != 8 && k != 10) return nullptr;
+    if (n_expert < k || n_expert > 512) return nullptr;
+    if (n_expert <= 256) {
+        if (k == 10) return norm ? route_plan<8, 10, true> : route_plan<8, 10, false>;
+        return norm ? route_plan<8, 8, true> : route_plan<8, 8, false>;
+    }
+    if (k == 10) return norm ? route_plan<16, 10, true> : route_plan<16, 10, false>;
+    return norm ? route_plan<16, 8, true> : route_plan<16, 8, false>;
 }
 }
 bool native_router_supported(int64_t n_expert, int64_t k) { return route_fn((int) n_expert, (int) k, true) != nullptr; }
@@ -246,7 +256,7 @@ void native_router(const float* logits, int32_t* ids, float* weights, int n_expe
         || overlap(logits, lb, ids, kb) || overlap(logits, lb, weights, kb)
         || overlap(ids, kb, weights, kb))
         throw std::invalid_argument("native router requires a stream, aligned spans, and disjoint outputs");
-    fn<<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights);
+    fn<<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, n_expert);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
@@ -256,7 +266,7 @@ void native_router_multi(const float* logits, int32_t* ids, float* weights, int 
     if (!stream || n_tok < 1 || !valid(logits, (size_t) n_tok * n_expert * 4) || !valid(ids, (size_t) n_tok * k * 4) ||
         !valid(weights, (size_t) n_tok * k * 4))
         throw std::invalid_argument("native router (multi) requires a stream and aligned [n,experts]/[n,k] buffers");
-    launch_pdl(fn, dim3((unsigned) n_tok), dim3(32, 8), 0, static_cast<cudaStream_t>(stream), logits, ids, weights);
+    launch_pdl(fn, dim3((unsigned) n_tok), dim3(32, 8), 0, static_cast<cudaStream_t>(stream), logits, ids, weights, n_expert);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
@@ -269,7 +279,7 @@ void native_router_plan(const float* logits, int32_t* ids, float* weights, int n
         plan.res == nullptr)
         throw std::invalid_argument("native router (plan) requires a stream, aligned buffers, a plan and at most 1024 entries");
     launch_pdl(fn, dim3(1), dim3(32, kResidentPlanMax / 32), 0, static_cast<cudaStream_t>(stream), logits, ids, weights,
-               n_tok, plan);
+               n_tok, n_expert, plan);
     static_assert(kRoutePlanMax == kResidentPlanMax, "the router's plan is resident_plan's block");
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));

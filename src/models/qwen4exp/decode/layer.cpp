@@ -296,7 +296,7 @@ bool moe_route(const WeightTable& tables, const ModelGeometry& g, int64_t layer,
 // activation here instead is an error that flips a selection.
 project_bf16(x, (const uint16_t*) w_router->data, b.logits, g.n_embd, g.n_expert, stream);
 // ---- routing: softmax over ALL experts, stable descending argsort with ties by index, gather, renormalise
-// the native fused router is built for 512 or 256 experts and 10 or 8 picks; anything else takes the generic top-k kernel
+// the native fused router is built for k..512 experts and 10 or 8 picks; anything else takes the generic top-k kernel
 if (native_router_supported(g.n_expert, k) && g.norm_topk) {
     try { native_router(b.logits, b.ids, b.weights, (int) g.n_expert, (int) k, stream); }
     catch (const std::exception& error) { err = v.name("router") + ": " + error.what(); return false; }
@@ -316,6 +316,17 @@ return true;}
 bool moe_route_window(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,
                       const float* x, float* logits, int32_t* ids, float* weights, int n, void* stream, std::string& err) {
     using namespace basalt::kernels;
+    if (n > 1 && native_router_supported(g.n_expert, k) && g.norm_topk) {
+        const LayerView v(tables, layer);
+        const WeightRef* w_router = v.get("ffn_gate_inp.weight");
+        if (w_router == nullptr) { err = v.name("ffn_gate_inp.weight") + " is missing"; return false; }
+        try {
+            bf16_gemv_fp32_mmvf_multi(x, g.n_embd, (const uint16_t*) w_router->data, logits, g.n_expert, g.n_embd,
+                                      g.n_expert, n, stream);
+            native_router_multi(logits, ids, weights, n, (int) g.n_expert, (int) k, stream);
+        } catch (const std::exception& e) { err = v.name("router") + ": " + e.what(); return false; }
+        return true;
+    }
     const bool batched = !(native_router_supported(g.n_expert, k) && g.norm_topk);
     if (!batched || n == 1) {
         for (int t = 0; t < n; ++t) {

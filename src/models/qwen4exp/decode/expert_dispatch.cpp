@@ -115,6 +115,25 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (!d.usage.empty())
         for (int64_t i = 0; i < n_tok * k; ++i)
             if (ids[i] >= 0 && ids[i] < d.n_expert) d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
+    if (!d.stats_decode.empty() && d.layers >= 0) {
+        const size_t base = (size_t) d.layers * (size_t) d.n_expert;
+        if (base + (size_t) d.n_expert <= d.stats_decode.size()) {
+            for (int64_t tok = 0; tok < n_tok; ++tok) {
+                const int32_t* row = ids + tok * k;
+                for (int64_t r = 0; r < k; ++r) {
+                    const int32_t e = row[r];
+                    if (e >= 0 && e < d.n_expert) {
+                        const size_t idx = base + (size_t) e;
+                        ++d.stats_decode[idx];
+                        if (r == 0) ++d.stats_decode_top1[idx];
+                        if (r < 3) ++d.stats_decode_top3[idx];
+                        d.stats_decode_inv_rank[idx] += 1.0 / (double) (r + 1);
+                    }
+                }
+            }
+            if (d.layers == 0) d.stats_decode_tokens += (uint64_t) n_tok;
+        }
+    }
     // ---- the GPU's share, decided and published FIRST so the GPU starts while the CPU works.  Distinct experts in
     // routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     const int64_t n = n_tok * k;

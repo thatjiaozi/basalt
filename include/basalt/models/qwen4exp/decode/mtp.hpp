@@ -286,6 +286,7 @@ private:
     uint8_t* dense_ = nullptr;
     uint64_t dense_bytes_ = 0;
     uint8_t* experts_ = nullptr;
+    int64_t n_mtp_expert_ = 512;
     void* state_arena_ = nullptr;
     QsaState st_;
     void* arena_ = nullptr;

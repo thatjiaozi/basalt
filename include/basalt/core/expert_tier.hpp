@@ -363,6 +363,10 @@ public:
     const float* zero_row() const { return zero_row_; }
 
     void report(const char* tag) const;
+    /// Optional exact routing telemetry (`BASALT_ROUTE_STATS_OUT=<path>`), written in Moonshine `.stats.json` format.
+    void note_prefill_routing(int layer, const int32_t* ids, int n_tokens, int k);
+    void note_decode_routing(int layer, const int32_t* ids, int n_tokens, int k);
+    void save_route_stats(const char* why);
     /// The routed experts so far: hits of the main card's slots, those plus the CPU's, a bus copy's or the second card's.
     int64_t hits() const { return hits_; }
     int64_t lookups() const { return hits_ + cpu_; }
@@ -568,6 +572,16 @@ private:
 
     core::ExpertMapTally map_;              ///< the expert map's sample, counted from the first expert_map()
     int64_t hits_ = 0, cpu_ = 0, ram_hits_ = 0, promoted_ = 0, fetched_ = 0, dropped_ = 0, peer_hits_ = 0, file_hits_ = 0;
+
+    std::string stats_path_;
+    std::vector<uint64_t> stats_prefill_;
+    std::vector<uint64_t> stats_decode_;
+    std::vector<uint64_t> stats_decode_top1_;
+    std::vector<uint64_t> stats_decode_top3_;
+    std::vector<double> stats_decode_inv_rank_;
+    uint64_t stats_requests_ = 0, stats_prefill_tokens_ = 0, stats_decode_tokens_ = 0;
+    std::chrono::steady_clock::time_point stats_saved_at_{};
+    void init_route_stats();
 };
 
 // (inline: the models that do not link the tier's other code call it too)

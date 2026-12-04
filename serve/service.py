@@ -5,6 +5,7 @@ import collections
 import contextlib
 import ctypes
 import inspect
+import os
 import subprocess
 import threading
 import time
@@ -81,6 +82,22 @@ BEST_MAX_READ_TOK_S = 200000  # a prompt read faster than this pairs the wrong t
 RATE_MIN_SPAN_S = 0.25      # below this span there is no rate yet: use the mean with the span floored
 # diagnostics, off unless the server flag sets them
 DEBUG = False            # --debug: one line per request plus the raw model text
+
+
+def _has_thinking_cycle(tail: list[int], limit: int) -> bool:
+    """True when the end of `tail` repeats a 2..24-token phrase >=6 times covering at least `limit` tokens."""
+    if os.environ.get("BASALT_PHRASE_LOOP_GUARD", "1") == "0":
+        return False
+    n = len(tail)
+    if limit <= 0 or n < limit:
+        return False
+    max_p = min(24, limit // 4, n // 6)
+    for p in range(2, max_p + 1):
+        reps = max(6, (limit + p - 1) // p)
+        span = reps * p
+        if n >= span and tail[-span:-p] == tail[-span + p:]:
+            return True
+    return False
 
 
 class Service:
@@ -1790,6 +1807,7 @@ class Service:
                     quoted, quoted_n, marker = False, 0, ""   # the answer ended inside a quote: its marker is text
                     pt_settled = False                  # the engine's PT line was applied to the total cap
                     run_id, run_n = None, 0             # the token the thinking is repeating, and how often in a row
+                    think_tail: list[int] = []          # recent reasoning token IDs for short-phrase cycle detection
                     reply_at = None                     # the prompt's token count where this reply's own tokens begin (once a pass continues it)
                     for ev in opening:
                         yield "event", ev
@@ -1895,8 +1913,15 @@ class Service:
                                 if parser.state == "reasoning":
                                     run_n = run_n + 1 if t == run_id else 1
                                     run_id = t
+                                    if self.thinking_loop_tokens:
+                                        think_tail.append(int(t))
+                                        keep_cap = max(512, self.thinking_loop_tokens * 2)
+                                        if len(think_tail) > keep_cap + 256:
+                                            del think_tail[:-keep_cap]
                                 else:
                                     run_n = 0
+                                    if think_tail:
+                                        think_tail.clear()
                                 thinking_n += parser.state == "reasoning"
                                 piece = detok.push(t)
                                 tail = (tail + piece)[-2:]
@@ -1926,8 +1951,10 @@ class Service:
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine
                                     break
-                                if (self.thinking_loop_tokens and run_n >= self.thinking_loop_tokens
-                                        and parser.state == "reasoning" and not parser.buf and not detok.pending()):
+                                if (self.thinking_loop_tokens
+                                        and parser.state == "reasoning" and not parser.buf and not detok.pending()
+                                        and (run_n >= self.thinking_loop_tokens
+                                             or _has_thinking_cycle(think_tail, self.thinking_loop_tokens))):
                                     wrap = looped = True
                                     break
                                 if reopen_force:
@@ -2082,7 +2109,13 @@ class Service:
                             if asked:
                                 print(f"[server] answer now: closing the thinking after {thinking_n} tokens", flush=True)
                             elif looped:
-                                print(f"[server] thinking repeated one token {run_n} times, ending it", flush=True)
+                                if run_n >= self.thinking_loop_tokens:
+                                    print(f"[server] thinking repeated one token {run_n} times, ending it", flush=True)
+                                else:
+                                    print(
+                                        f"[server] thinking repeated a short phrase across {self.thinking_loop_tokens}+ tokens, ending it",
+                                        flush=True,
+                                    )
                             elif reopened:
                                 print(f"[server] thinking reopened after {thinking_n} tokens with no answer or call, closing it and forcing a call", flush=True)
                             else:
