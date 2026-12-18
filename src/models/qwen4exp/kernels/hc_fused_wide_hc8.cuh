@@ -285,25 +285,27 @@ __global__ void __launch_bounds__(THREADS) hc_wide_router_kernel(const __grid_co
     __shared__ float partials[32 * WARPS];
     __shared__ __align__(8) uint64_t bar;
     const int tid = threadIdx.x, r = blockIdx.x;
-    const int e0 = r * NE / NRT, e1 = (r + 1) * NE / NRT;
-    const int t0 = base_t0 + blockIdx.y * T;
     HcFusedArgs a = L.a;
+    const int ne_tot = a.n_expert;
+    const int e0 = r * ne_tot / NRT, e1 = (r + 1) * ne_tot / NRT;
+    const int t0 = base_t0 + blockIdx.y * T;
     const bool sh = r == 0 && a.w_gate_sh != nullptr;
-    if (tid == 0) {
+    const unsigned bytes = (unsigned) (e1 - e0) * N * 2;
+    const unsigned tx_bytes = bytes + (sh ? N * 2 : 0);
+    if (tid == 0 && tx_bytes > 0) {
         mbar_init(&bar, 1);
-        const unsigned bytes = (unsigned) (e1 - e0) * N * 2;
-        mbar_expect_tx(&bar, bytes + (sh ? N * 2 : 0));
-        bulk_g2s(wsm, a.w_router + (size_t) e0 * N, bytes, &bar);
+        mbar_expect_tx(&bar, tx_bytes);
+        if (bytes > 0) bulk_g2s(wsm, a.w_router + (size_t) e0 * N, bytes, &bar);
         if (sh) bulk_g2s(wsm + (size_t) (e1 - e0) * N, a.w_gate_sh, N * 2, &bar);
     }
     pdl_wait();
     pdl_launch_dependents();
-    if (tid == 0) mbar_wait(&bar, 0);
+    if (tid == 0 && tx_bytes > 0) mbar_wait(&bar, 0);
     __syncthreads();
     a.mixed += (size_t) t0 * N;
-    a.logits += (size_t) t0 * NE;
+    a.logits += (size_t) t0 * a.n_expert;
     if (a.gate_sh != nullptr) a.gate_sh += t0;
-    hc_router_rows<T>(a, wsm, e0, e1, tid, partials, nullptr, 0, sh);
+    if (tx_bytes > 0) hc_router_rows<T>(a, wsm, e0, e1, tid, partials, nullptr, 0, sh);
     const int nq = T * (N / 32), q0 = r * nq / NRT, q1 = (r + 1) * nq / NRT;
     if (a.xq != nullptr) {
         HcQ81* const dst = static_cast<HcQ81*>(a.xq) + (size_t) t0 * (N / 32);
@@ -329,8 +331,8 @@ __global__ void __launch_bounds__(THREADS) hc_wide_top10_kernel(const __grid_con
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int k = blockIdx.x * WARPS + warp;
     if (k < a.T)
-        hc_top10<false>(a.logits + (size_t) k * NE, a.ids + (size_t) k * KT, a.weights + (size_t) k * KT, lane,
-                        cand_sm + warp * CAND_WORDS, nullptr, 0, nullptr, 0);
+        hc_top10<false>(a.logits + (size_t) k * a.n_expert, a.ids + (size_t) k * KT, a.weights + (size_t) k * KT, lane,
+                        cand_sm + warp * CAND_WORDS, nullptr, 0, nullptr, 0, a.n_expert);
 }
 #endif
 

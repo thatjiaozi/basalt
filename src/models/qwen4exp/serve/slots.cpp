@@ -822,7 +822,15 @@ bool Engine::read_windows(Session& self, const int64_t* ids, int64_t a, int64_t 
 bool Engine::read_finish(int b, std::vector<uint32_t>& hist, int64_t& hist_tokens, std::string& e) {
     reading_claims.finish(b);
     sp.set_ple_warm(nullptr, 0, 0, 0);
-    if (!drive.d.usage.empty() && stages.empty() && !sp.route_hist_take(hist, hist_tokens)) hist.clear();
+    if (!drive.d.usage.empty() && stages.empty()) {
+        if (!sp.route_hist_take(hist, hist_tokens)) {
+            hist.clear();
+        } else if (!stats_prefill.empty() && stats_prefill.size() == hist.size()) {
+            for (size_t i = 0; i < hist.size(); ++i) stats_prefill[i] += (uint64_t) hist[i];
+            stats_prefill_tokens += (uint64_t) hist_tokens;
+            ++stats_requests;
+        }
+    }
     return read_release(hist, true, e);
 }
 

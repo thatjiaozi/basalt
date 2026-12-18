@@ -601,3 +601,27 @@ class ThinkingBudget(unittest.TestCase):
                 self.assertEqual(code, 400)
                 self.assertIn("reasoning_budget_tokens", b["error"]["message"])
         self.assertEqual(self.engine.prompts, [])
+
+    def test_a_short_phrase_cycle_in_the_thinking_ends_it(self):
+        """Multi-token cycles like 'Hmm?\\n\\n' repeated across >=256 tokens end thinking and let the model answer."""
+        import os
+        from unittest import mock
+        from serve import service_think
+        from serve.service_core import REASONING_CLOSE
+        # Under ByteTokenizer, "Hmm?\n\n" is 6 tokens; 43 * 6 = 258 >= 256 tokens.
+        self.engine.THOUGHT = "Checking NBL offsets. " + "Hmm?\n\n" * 70
+        self.engine.ANSWER = "Resolved."
+        code, b = self.openai(max_tokens=2000)
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        self.assertEqual(msg["content"], "Resolved.")
+        self.assertEqual(b["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(msg["reasoning_content"],
+                         "Checking NBL offsets. " + "Hmm?\n\n" * 43 + REASONING_CLOSE.split("</think>")[0])
+
+        cycle = [101, 202, 303] * 40
+        with mock.patch.dict(os.environ, {"BASALT_PHRASE_LOOP_GUARD": "1"}):
+            self.assertTrue(service_think._has_thinking_cycle(cycle, 64))
+        with mock.patch.dict(os.environ, {"BASALT_PHRASE_LOOP_GUARD": "0"}):
+            self.assertFalse(service_think._has_thinking_cycle(cycle, 64))
+

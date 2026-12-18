@@ -407,7 +407,7 @@ __device__ void hc_router_rows(const HcFusedArgs& a, const uint16_t* wsm, int e0
                 const float sum = warp_sum16_ftz(v, lane);
                 const int m = r * 16 + (lane >> 1), e = m / TG, q = m - e * TG;
                 if ((lane & 1) == 0 && m < NV && e < ne && k0 + q < T) {
-                    a.logits[(size_t) (k0 + q) * NE + e0 + e] = sum;
+                    a.logits[(size_t) (k0 + q) * a.n_expert + e0 + e] = sum;
                     if (lg64 != nullptr) st_tagged(lg64 + (size_t) (k0 + q) * NE + e0 + e, sum, tag);
                 } else if ((lane & 1) == 0 && m < NV && e == ne && sh && k0 + q < T) {
                     a.gate_sh[k0 + q] = __fdividef(1.0f, 1.0f + __expf(-sum));
@@ -425,18 +425,25 @@ __device__ void hc_router_rows(const HcFusedArgs& a, const uint16_t* wsm, int e0
 // `tg` non-null: the logits come as tagged data (settled on `tag`) instead of plain floats from `logits`.
 template <bool DBG>
 __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int lane, uint32_t* cand,
-                         unsigned long long* dbg, int b, const unsigned long long* tg, unsigned tag) {
+                         unsigned long long* dbg, int b, const unsigned long long* tg, unsigned tag, int n_expert) {
     float values[16];
     if (tg != nullptr) {
         unsigned long long w[16];
+        const unsigned long long neg_inf_tagged = ((unsigned long long) tag << 32) | 0xff800000ull;
 #pragma unroll
-        for (int i = 0; i < 16; ++i) w[i] = ld_tagged_raw(tg + lane + i * 32);
+        for (int i = 0; i < 16; ++i) {
+            const int e = lane + i * 32;
+            w[i] = e < n_expert ? ld_tagged_raw(tg + e) : neg_inf_tagged;
+        }
         tagged_settle(w, tag, [&](int i) { return tg + lane + i * 32; });
 #pragma unroll
         for (int i = 0; i < 16; ++i) values[i] = __uint_as_float((unsigned) w[i]);
     } else {
 #pragma unroll
-        for (int i = 0; i < 16; ++i) values[i] = __ldcg(logits + lane + i * 32);
+        for (int i = 0; i < 16; ++i) {
+            const int e = lane + i * 32;
+            values[i] = e < n_expert ? __ldcg(logits + e) : -INFINITY;
+        }
     }
     float maximum = -INFINITY;
 #pragma unroll
@@ -453,6 +460,7 @@ __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int 
     for (int i = 0; i < 16; ++i) {
         values[i] = mul_ftz(values[i], reciprocal);
         if (isnan(values[i])) values[i] = -FLT_MAX;
+        if (lane + i * 32 >= n_expert) values[i] = -INFINITY;
     }
     stamp<DBG>(dbg, b, 12, lane);
     // (v, e) before (v', e') when v > v' or (v == v' and e < e')
@@ -529,8 +537,8 @@ __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int 
 template <bool DBG>
 __device__ __noinline__ void hc_top10_item(const float* logits, int32_t* ids, float* weights, int lane, uint32_t* cand,
                                            unsigned long long* dbg, int b, const unsigned long long* tg,
-                                           unsigned tag) {
-    hc_top10<DBG>(logits, ids, weights, lane, cand, dbg, b, tg, tag);
+                                           unsigned tag, int n_expert) {
+    hc_top10<DBG>(logits, ids, weights, lane, cand, dbg, b, tg, tag, n_expert);
 }
 
 }  // namespace

@@ -199,7 +199,7 @@ bool moe_route(const WeightTable& tables, const ModelGeometry& g, int64_t layer,
 // activation here instead is an error that flips a selection.
 project_bf16(x, (const uint16_t*) w_router->data, b.logits, g.n_embd, g.n_expert, stream);
 // ---- routing: softmax over ALL experts, stable descending argsort with ties by index, gather, renormalise
-// the native fused router is built for 512 or 256 experts and 10 or 8 picks; anything else takes the generic top-k kernel
+// the native fused router is built for k..512 experts and 10 or 8 picks; anything else takes the generic top-k kernel
 if (native_router_supported(g.n_expert, k) && g.norm_topk) {
     try { native_router(b.logits, b.ids, b.weights, (int) g.n_expert, (int) k, stream); }
     catch (const std::exception& error) { err = v.name("router") + ": " + error.what(); return false; }

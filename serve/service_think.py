@@ -1,8 +1,26 @@
 """The thinking of a reply: the loop watch, a pass's sampling, the cap a text prompt settles and the close that ends it."""
 from __future__ import annotations
 
+import os
+
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
 from serve.prompt import CTX_SLACK, overflow_error
+
+
+def _has_thinking_cycle(tail: list[int], limit: int) -> bool:
+    """True when the end of `tail` repeats a 2..24-token phrase >=6 times covering at least `limit` tokens."""
+    if os.environ.get("BASALT_PHRASE_LOOP_GUARD", "1") == "0":
+        return False
+    n = len(tail)
+    if limit <= 0 or n < limit:
+        return False
+    max_p = min(24, limit // 4, n // 6)
+    for p in range(2, max_p + 1):
+        reps = max(6, (limit + p - 1) // p)
+        span = reps * p
+        if n >= span and tail[-span:-p] == tail[-span + p:]:
+            return True
+    return False
 
 
 def phase_sampling(sampling, thinking: bool, in_thinking: bool):
@@ -24,19 +42,31 @@ def phase_sampling(sampling, thinking: bool, in_thinking: bool):
 
 
 class ThinkWatch:
-    """Reads a reply's thinking for a loop: one token repeated, or code blocks piling up."""
+    """Reads a reply's thinking for a loop: one token repeated, a short phrase cycle, or code blocks piling up."""
 
     def __init__(self):
         self.run_id, self.run_n = None, 0       # the token the thinking is repeating, and how often in a row
+        self.tail: list[int] = []               # recent reasoning token IDs for short-phrase cycle detection
         self.fences, self.carry = 0, ""         # ``` fences counted across token boundaries in reasoning
 
-    def token(self, t, reasoning: bool) -> None:
+    def token(self, t, reasoning: bool, loop_limit: int = 0) -> None:
         """One generated token, read while the parser is (or is not) inside the thinking."""
         if reasoning:
             self.run_n = self.run_n + 1 if t == self.run_id else 1
             self.run_id = t
+            if loop_limit:
+                self.tail.append(int(t))
+                keep_cap = max(512, loop_limit * 2)
+                if len(self.tail) > keep_cap + 256:
+                    del self.tail[:-keep_cap]
         else:
             self.run_n = 0
+            if self.tail:
+                self.tail.clear()
+
+    def cycled(self, limit: int) -> bool:
+        """True when recent reasoning tokens repeat a short multi-token phrase across at least `limit` tokens."""
+        return bool(limit and _has_thinking_cycle(self.tail, limit))
 
     def stagnated(self, piece: str, reasoning: bool, max_codeblocks: int) -> str:
         """Why the thinking has stalled on code blocks ("" when it has not) after this piece of text."""

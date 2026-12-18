@@ -1,6 +1,7 @@
 #include "basalt/kernels/fp8_gemm.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "run.hpp"
+#include "stage2_dump.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
@@ -173,6 +174,8 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
             r_narrow(m.Rb, T * D, m.cs);
         }
+        if (half == 1 && l == LE - 1)
+            stage2_dump::maybe_dump_r48_and_toks(p0, c0, T, D, tokens, m.Rb, m.cs);
     }
     // the block drafter's tap of the last layer: the chunk's final hc read over its last rows (the mix entering the
     // final norm), what the drafter's context rows hold at their positions

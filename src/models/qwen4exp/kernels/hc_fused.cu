@@ -148,7 +148,8 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream, bool chain = 
     const DevInfo& d = dev_info();
     if (!d.ok || a.T < 1 || a.T > MAXT || !a.R || !a.R_out || !a.w_norm || !a.w_down || !a.w_up || !a.lo || !a.rs ||
         !a.mixed || !a.xn || (a.w_inject && !a.inject_out) || (a.apply && (!a.bo_prev || !a.inj_prev)) ||
-        (a.w_router && (!a.logits || !a.ids || !a.weights)) || (a.apply && a.inj_prev == a.inject_out) ||
+        (a.w_router && (a.n_expert < 32 || a.n_expert > NE || !a.logits || !a.ids || !a.weights)) ||
+        (a.apply && a.inj_prev == a.inject_out) ||
         (a.pub_ctr && (!a.w_router || !a.xq)) ||
         (a.w_gate_sh && (!a.w_router || !a.gate_sh || (reinterpret_cast<uintptr_t>(a.w_gate_sh) & 15u) != 0)) ||
         (a.xq_sh && !a.w_router) || (a.c_parts && (a.T != 1 || !a.apply || !a.c_w || a.c_k < 1 || a.c_k > 16)) ||
@@ -275,7 +276,8 @@ static void hc_fused_read_wide_hc8(const HcFusedArgs& a, void* stream) {
     const cudaStream_t s = (cudaStream_t) stream;
     if (!d.ok || a.T > kHcMaxWindow || !a.R || !a.R_out || !a.w_norm || !a.w_down || !a.w_up || !a.lo || !a.rs ||
         !a.mixed || !a.xn || (a.w_inject && !a.inject_out) || (a.apply && (!a.bo_prev || !a.inj_prev)) ||
-        (a.w_router && (!a.logits || !a.ids || !a.weights)) || (a.apply && a.inj_prev == a.inject_out) ||
+        (a.w_router && (a.n_expert < 32 || a.n_expert > NE || !a.logits || !a.ids || !a.weights)) ||
+        (a.apply && a.inj_prev == a.inject_out) ||
         (a.w_gate_sh && (!a.w_router || !a.gate_sh || (reinterpret_cast<uintptr_t>(a.w_gate_sh) & 15u) != 0)) ||
         (a.xq_sh && !a.w_router)) {
         basalt::log::error("basalt", "hc_fused_read: invalid arguments for a wide 8-bit read");
@@ -413,7 +415,7 @@ void HC_FUSED_READ(const HcFusedArgs& a, void* stream) {
         at(b.inject_out, (size_t) HC);
         at(b.mixed, (size_t) N);
         at(b.xn, (size_t) D);
-        at(b.logits, (size_t) NE);
+        at(b.logits, (size_t) a.n_expert);
         at(b.ids, (size_t) KT);
         at(b.weights, (size_t) KT);
         at(b.gate_sh, (size_t) 1);

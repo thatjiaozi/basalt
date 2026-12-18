@@ -11,6 +11,8 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <utility>
 #include <vector>
@@ -599,6 +601,196 @@ void ExpertTier::seed_copies_enqueue(int64_t n_each, bool base_shares) {
 bool ExpertTier::seed_copies(int64_t n_each, bool base_shares) {
     seed_copies_enqueue(n_each, base_shares);
     return finish_bulk();
+}
+
+namespace {
+
+bool parse_stats_u64(const std::string& s, const char* key, uint64_t& out) {
+    const std::string needle = std::string("\"") + key + "\"";
+    size_t p = s.find(needle);
+    if (p == std::string::npos) return false;
+    p = s.find(':', p + needle.size());
+    if (p == std::string::npos) return false;
+    ++p;
+    while (p < s.size() && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r')) ++p;
+    char* end = nullptr;
+    const unsigned long long v = std::strtoull(s.c_str() + p, &end, 10);
+    if (end == s.c_str() + p) return false;
+    out = (uint64_t) v;
+    return true;
+}
+
+bool parse_stats_u64_vec(const std::string& s, const char* key, size_t n, std::vector<uint64_t>& out) {
+    const std::string needle = std::string("\"") + key + "\"";
+    size_t p = s.find(needle);
+    if (p == std::string::npos) return false;
+    p = s.find('[', p + needle.size());
+    if (p == std::string::npos) return false;
+    ++p;
+    out.assign(n, 0);
+    for (size_t i = 0; i < n; ++i) {
+        while (p < s.size() && (s[p] == ' ' || s[p] == ',' || s[p] == '\n' || s[p] == '\r' || s[p] == '\t')) ++p;
+        if (p >= s.size() || s[p] == ']') return false;
+        char* end = nullptr;
+        const unsigned long long v = std::strtoull(s.c_str() + p, &end, 10);
+        if (end == s.c_str() + p) return false;
+        out[i] = (uint64_t) v;
+        p = (size_t) (end - s.c_str());
+    }
+    return true;
+}
+
+bool parse_stats_f64_vec(const std::string& s, const char* key, size_t n, std::vector<double>& out) {
+    const std::string needle = std::string("\"") + key + "\"";
+    size_t p = s.find(needle);
+    if (p == std::string::npos) return false;
+    p = s.find('[', p + needle.size());
+    if (p == std::string::npos) return false;
+    ++p;
+    out.assign(n, 0.0);
+    for (size_t i = 0; i < n; ++i) {
+        while (p < s.size() && (s[p] == ' ' || s[p] == ',' || s[p] == '\n' || s[p] == '\r' || s[p] == '\t')) ++p;
+        if (p >= s.size() || s[p] == ']') return false;
+        char* end = nullptr;
+        const double v = std::strtod(s.c_str() + p, &end);
+        if (end == s.c_str() + p) return false;
+        out[i] = v;
+        p = (size_t) (end - s.c_str());
+    }
+    return true;
+}
+
+}  // namespace
+
+void ExpertTier::init_route_stats() {
+    const char* env = std::getenv("BASALT_ROUTE_STATS_OUT");
+    if (env == nullptr || env[0] == '\0' || n_layers_ <= 0 || n_expert_ <= 0) return;
+    stats_path_ = env;
+    const size_t n = (size_t) n_layers_ * (size_t) n_expert_;
+    stats_prefill_.assign(n, 0);
+    stats_decode_.assign(n, 0);
+    stats_decode_top1_.assign(n, 0);
+    stats_decode_top3_.assign(n, 0);
+    stats_decode_inv_rank_.assign(n, 0.0);
+    stats_saved_at_ = std::chrono::steady_clock::now();
+
+    FILE* f = std::fopen(stats_path_.c_str(), "rb");
+    if (f != nullptr) {
+        std::fseek(f, 0, SEEK_END);
+        const long sz = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        if (sz > 0 && sz < (64l << 20)) {
+            std::string text((size_t) sz, '\0');
+            if (std::fread(text.data(), 1, (size_t) sz, f) == (size_t) sz) {
+                uint64_t nl = 0, ne = 0;
+                std::vector<uint64_t> p, d, d1, d3;
+                std::vector<double> inv;
+                if (parse_stats_u64(text, "n_layers", nl) && parse_stats_u64(text, "n_expert", ne) &&
+                    nl == (uint64_t) n_layers_ && ne == (uint64_t) n_expert_ &&
+                    parse_stats_u64_vec(text, "prefill", n, p) &&
+                    parse_stats_u64_vec(text, "decode", n, d) &&
+                    parse_stats_u64_vec(text, "decode_top1", n, d1) &&
+                    parse_stats_u64_vec(text, "decode_top3", n, d3) &&
+                    parse_stats_f64_vec(text, "decode_inv_rank", n, inv)) {
+                    stats_prefill_.swap(p);
+                    stats_decode_.swap(d);
+                    stats_decode_top1_.swap(d1);
+                    stats_decode_top3_.swap(d3);
+                    stats_decode_inv_rank_.swap(inv);
+                    (void) parse_stats_u64(text, "requests", stats_requests_);
+                    (void) parse_stats_u64(text, "prefill_tokens", stats_prefill_tokens_);
+                    (void) parse_stats_u64(text, "decode_tokens", stats_decode_tokens_);
+                    basalt::log::info(s_.area.c_str(), "route stats resumed from %s (req=%llu prefill_tok=%llu decode_tok=%llu)",
+                                      stats_path_.c_str(), (unsigned long long) stats_requests_,
+                                      (unsigned long long) stats_prefill_tokens_, (unsigned long long) stats_decode_tokens_);
+                }
+            }
+        }
+        std::fclose(f);
+    } else {
+        basalt::log::info(s_.area.c_str(), "route stats recording enabled -> %s (%dx%d)",
+                          stats_path_.c_str(), n_layers_, n_expert_);
+    }
+}
+
+void ExpertTier::note_prefill_routing(int layer, const int32_t* ids, int n_tokens, int k) {
+    if (stats_path_.empty() || ids == nullptr || n_tokens <= 0 || k <= 0 || layer < 0 || layer >= n_layers_) return;
+    if (layer == 0) {
+        stats_prefill_tokens_ += (uint64_t) n_tokens;
+        ++stats_requests_;
+    }
+    const size_t base = (size_t) layer * (size_t) n_expert_;
+    const int total = n_tokens * k;
+    for (int i = 0; i < total; ++i) {
+        const int e = ids[i];
+        if (e >= 0 && e < n_expert_) ++stats_prefill_[base + (size_t) e];
+    }
+}
+
+void ExpertTier::note_decode_routing(int layer, const int32_t* ids, int n_tokens, int k) {
+    if (stats_path_.empty() || ids == nullptr || n_tokens <= 0 || k <= 0 || layer < 0 || layer >= n_layers_) return;
+    if (layer == 0) stats_decode_tokens_ += (uint64_t) n_tokens;
+    const size_t base = (size_t) layer * (size_t) n_expert_;
+    for (int t = 0; t < n_tokens; ++t) {
+        for (int r = 0; r < k; ++r) {
+            const int e = ids[t * k + r];
+            if (e < 0 || e >= n_expert_) continue;
+            const size_t idx = base + (size_t) e;
+            ++stats_decode_[idx];
+            if (r == 0) ++stats_decode_top1_[idx];
+            if (r < 3) ++stats_decode_top3_[idx];
+            stats_decode_inv_rank_[idx] += 1.0 / (double) (r + 1);
+        }
+    }
+    if (layer == n_layers_ - 1) {
+        const auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration<double>(now - stats_saved_at_).count() >= 30.0) {
+            save_route_stats("periodic");
+        }
+    }
+}
+
+void ExpertTier::save_route_stats(const char* why) {
+    if (stats_path_.empty() || stats_decode_.empty()) return;
+    const std::string tmp = stats_path_ + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (f == nullptr) {
+        basalt::log::warn(s_.area.c_str(), "route stats could not open %s", tmp.c_str());
+        return;
+    }
+    auto write_u64 = [&](const char* name, const std::vector<uint64_t>& v, bool comma) {
+        std::fprintf(f, "  \"%s\": [", name);
+        for (size_t i = 0; i < v.size(); ++i)
+            std::fprintf(f, i ? ",%llu" : "%llu", (unsigned long long) v[i]);
+        std::fprintf(f, "]%s\n", comma ? "," : "");
+    };
+    auto write_f64 = [&](const char* name, const std::vector<double>& v, bool comma) {
+        std::fprintf(f, "  \"%s\": [", name);
+        for (size_t i = 0; i < v.size(); ++i)
+            std::fprintf(f, i ? ",%.4f" : "%.4f", v[i]);
+        std::fprintf(f, "]%s\n", comma ? "," : "");
+    };
+    std::fprintf(f, "{\n");
+    std::fprintf(f, "  \"version\": 1,\n");
+    std::fprintf(f, "  \"n_layers\": %d,\n", n_layers_);
+    std::fprintf(f, "  \"n_expert\": %d,\n", n_expert_);
+    std::fprintf(f, "  \"requests\": %llu,\n", (unsigned long long) stats_requests_);
+    std::fprintf(f, "  \"prefill_tokens\": %llu,\n", (unsigned long long) stats_prefill_tokens_);
+    std::fprintf(f, "  \"decode_tokens\": %llu,\n", (unsigned long long) stats_decode_tokens_);
+    write_u64("prefill", stats_prefill_, true);
+    write_u64("decode", stats_decode_, true);
+    write_u64("decode_top1", stats_decode_top1_, true);
+    write_u64("decode_top3", stats_decode_top3_, true);
+    write_f64("decode_inv_rank", stats_decode_inv_rank_, false);
+    std::fprintf(f, "}\n");
+    const bool ok = std::fclose(f) == 0 && std::rename(tmp.c_str(), stats_path_.c_str()) == 0;
+    if (ok)
+        basalt::log::info(s_.area.c_str(), "route stats saved to %s (%s, req=%llu prefill_tok=%llu decode_tok=%llu)",
+                          stats_path_.c_str(), why, (unsigned long long) stats_requests_,
+                          (unsigned long long) stats_prefill_tokens_, (unsigned long long) stats_decode_tokens_);
+    else
+        basalt::log::warn(s_.area.c_str(), "route stats write failed for %s", stats_path_.c_str());
+    stats_saved_at_ = std::chrono::steady_clock::now();
 }
 
 }  // namespace basalt::core

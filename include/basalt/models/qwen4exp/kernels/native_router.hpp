@@ -11,7 +11,7 @@ namespace basalt::kernels {
 // computed probabilities select the lower expert index. All spans must be
 // four-byte aligned and outputs disjoint from each other and the input.
 // Requires a nonnull ordered CUDA stream. No allocation or synchronization.
-// Built for 512 or 256 experts and 10 or 8 picks (native_router_supported); anything else throws.
+// Built for k..512 experts and 10 or 8 picks (native_router_supported); anything else throws.
 bool native_router_supported(int64_t n_expert, int64_t k);
 void native_router(const float* logits, int32_t* ids, float* weights, int n_expert, int k, void* stream);
 /// n_tok rows at once (logits [n,n_expert], ids/weights [n,k]); each row exactly as the single call.  `norm` false: the k

@@ -149,34 +149,39 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
                 if (warp >= 1 && warp <= 3)
                     hc_top10_item<DBG>(L.t10_dummy, reinterpret_cast<int32_t*>(L.t10_scratch + (size_t) b * 2 * KT),
                                        L.t10_scratch + (size_t) b * 2 * KT + KT, tid & 31,
-                                       reinterpret_cast<uint32_t*>(smem) + (warp - 1) * CAND_WORDS, nullptr, b, nullptr, 0);
+                                       reinterpret_cast<uint32_t*>(smem) + (warp - 1) * CAND_WORDS, nullptr, b, nullptr, 0, NE);
                 __syncthreads();
             }
             stamp<DBG>(dbg, b, 8, tid);
             const int k = tid >> 5;
             uint32_t* cand = reinterpret_cast<uint32_t*>(smem) + k * CAND_WORDS;
             if (k < T)
-                hc_top10_item<DBG>(a.logits + (size_t) k * NE, a.ids + (size_t) k * KT, a.weights + (size_t) k * KT, tid & 31,
-                                   cand, tid < 32 ? dbg : nullptr, b, L.lg64 + (size_t) k * NE, tag);
+                hc_top10_item<DBG>(a.logits + (size_t) k * a.n_expert, a.ids + (size_t) k * KT, a.weights + (size_t) k * KT, tid & 31,
+                                   cand, tid < 32 ? dbg : nullptr, b, L.lg64 + (size_t) k * NE, tag, a.n_expert);
             if (a.pub_ctr != nullptr) cta_signal(a.pub_ctr + 1, tid);   // the ids are out
             __syncthreads();
             stamp<DBG>(dbg, b, 6, tid);
         } else {
-            const int r = item - it.rt, e0 = r * NE / NRT, e1 = (r + 1) * NE / NRT;
+            const int ne_tot = a.n_expert;
+            const int r = item - it.rt, e0 = r * ne_tot / NRT, e1 = (r + 1) * ne_tot / NRT;
             const bool sh = r == 0 && a.w_gate_sh != nullptr;   // item 0's spare row: the shared expert's gate input
             char* const rt_p = smem + RT_MAX_ROWS * N * 2;
-            if (tid == 0) {   // the rows into shared memory while the up slices run
-                const unsigned bytes = (unsigned) (e1 - e0) * N * 2;
-                mbar_expect_tx(&bars[1], bytes + (sh ? N * 2 : 0));
-                bulk_g2s(smem, a.w_router + (size_t) e0 * N, bytes, &bars[1]);
+            const unsigned bytes = (unsigned) (e1 - e0) * N * 2;
+            const unsigned tx_bytes = bytes + (sh ? N * 2 : 0);
+            if (tid == 0 && tx_bytes > 0) {   // the rows into shared memory while the up slices run
+                mbar_expect_tx(&bars[1], tx_bytes);
+                if (bytes > 0) bulk_g2s(smem, a.w_router + (size_t) e0 * N, bytes, &bars[1]);
                 if (sh) bulk_g2s(smem + bytes, a.w_gate_sh, N * 2, &bars[1]);
             }
             cta_wait(&sy->up.v, (unsigned) it.nu, tid, false);
-            mbar_wait(&bars[1], rt_ph);
-            rt_ph ^= 1u;
+            if (tx_bytes > 0) {
+                mbar_wait(&bars[1], rt_ph);
+                rt_ph ^= 1u;
+            }
             stamp<DBG>(dbg, b, 4, tid);
-            hc_router_rows<T>(a, reinterpret_cast<const uint16_t*>(smem), e0, e1, tid, reinterpret_cast<float*>(rt_p), L.lg64,
-                              tag, sh);
+            if (tx_bytes > 0)
+                hc_router_rows<T>(a, reinterpret_cast<const uint16_t*>(smem), e0, e1, tid, reinterpret_cast<float*>(rt_p), L.lg64,
+                                  tag, sh);
             stamp<DBG>(dbg, b, 5, tid);
             const int nq = T * (N / 32), q0 = r * nq / NRT, q1 = (r + 1) * nq / NRT;
             if (a.xq != nullptr) {   // the item's share of mixed's q8_1 blocks, while the top-10 runs

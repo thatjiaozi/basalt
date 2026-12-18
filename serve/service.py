@@ -308,7 +308,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                     break
                                 raw_ids.append(t)
                                 seg.append(t)
-                                watch.token(t, parser.state == "reasoning")
+                                watch.token(t, parser.state == "reasoning", self.thinking_loop_tokens)
                                 thinking_n += parser.state == "reasoning"
                                 piece = detok.push(t)
                                 tail = (tail + piece)[-2:]
@@ -340,10 +340,20 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                     break
                                 think_stagnated = watch.stagnated(piece, parser.state == "reasoning",
                                                                   self.thinking_max_codeblocks)
-                                if (((self.thinking_loop_tokens and watch.run_n >= self.thinking_loop_tokens) or think_stagnated)
+                                think_cycled = (
+                                    self.thinking_loop_tokens
+                                    and watch.run_n < self.thinking_loop_tokens
+                                    and watch.cycled(self.thinking_loop_tokens)
+                                )
+                                if (((self.thinking_loop_tokens and watch.run_n >= self.thinking_loop_tokens)
+                                     or think_cycled or think_stagnated)
                                         and parser.state == "reasoning" and not parser.buf and not detok.pending()):
                                     wrap = looped = True
-                                    loop_reason = think_stagnated or f"repeated one token {watch.run_n} times"
+                                    loop_reason = (
+                                        think_stagnated
+                                        or (f"repeated a short phrase across {self.thinking_loop_tokens}+ tokens"
+                                            if think_cycled else f"repeated one token {watch.run_n} times")
+                                    )
                                     watch.reset_fences()
                                     break
                                 if reopen_force:
