@@ -467,6 +467,42 @@ class ServiceCore:
             raise ValueError(f"reasoning_budget_tokens: expected a whole number (0 = none), not {value!r}")
         return value if value > 0 else None
 
+    def reasoning_wrapup_tokens(self, req) -> int:
+        """Optional soft wrap-up window (in tokens before `reasoning_budget_tokens`) where an open-thought summary cue
+        is injected so the model finishes its sentence and closes `</think>` naturally instead of being cut mid-word."""
+        req = req if isinstance(req, dict) else {}
+        value = req.get("reasoning_wrapup_tokens")
+        if value is None:
+            return 0
+        if isinstance(value, float) and value.is_integer():
+            value = int(value)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"reasoning_wrapup_tokens: expected a non-negative whole number, not {value!r}")
+        return value
+
+    def reasoning_prefix(self, req) -> str:
+        """Optional open-`<think>` text prefill appended right after `<|im_start|>assistant\\n<think>\\n` so the model
+        continues reasoning seamlessly from a clean prefix without modifying user/system messages."""
+        req = req if isinstance(req, dict) else {}
+        value = req.get("reasoning_prefix")
+        if value is None or value == "":
+            return ""
+        if not isinstance(value, str):
+            raise ValueError(f"reasoning_prefix: expected a string, not {type(value).__name__}")
+        cleaned = value
+        for bad_tag in (
+            "<think>",
+            "</think>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "<tool_call>",
+            "</tool_call>",
+            "<tool_response>",
+            "</tool_response>",
+        ):
+            cleaned = cleaned.replace(bad_tag, "")
+        return cleaned
+
     def with_defaults(self, sampling):
         """The request's sampling with the server's defaults in the fields it leaves out. A greedy request
         (temperature 0) takes no default penalty: its own penalties stay, a preset's would still move its argmax."""

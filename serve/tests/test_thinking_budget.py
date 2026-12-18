@@ -625,3 +625,36 @@ class ThinkingBudget(unittest.TestCase):
         with mock.patch.dict(os.environ, {"BASALT_PHRASE_LOOP_GUARD": "0"}):
             self.assertFalse(service_think._has_thinking_cycle(cycle, 64))
 
+    def test_reasoning_wrapup_prefix_and_budget_hit(self):
+        # 1. Hard budget hit sets reasoning_budget_hit=True in completion_tokens_details
+        code, b = self.openai(reasoning_budget_tokens=20, max_tokens=400)
+        self.assertEqual(code, 200, b)
+        self.assertTrue(b["usage"]["completion_tokens_details"]["reasoning_budget_hit"])
+        self.assertGreaterEqual(b["usage"]["reasoning_tokens"], 20)
+
+        # 2. Natural finish before budget sets reasoning_budget_hit=False
+        self.engine.prompts.clear()
+        code, b = self.openai(reasoning_budget_tokens=500, max_tokens=800)
+        self.assertEqual(code, 200, b)
+        self.assertFalse(b["usage"]["completion_tokens_details"]["reasoning_budget_hit"])
+
+        # 3. Soft wrap-up window injects summary cue at budget - wrapup_tokens
+        self.engine.prompts.clear()
+        self.engine.caps.clear()
+        code, b = self.openai(reasoning_budget_tokens=150, reasoning_wrapup_tokens=40, max_tokens=800)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(self.engine.caps[0], 110)
+        self.assertGreaterEqual(len(self.engine.prompts), 2)
+        self.assertIn("Considering the limited thinking budget", self.tok.decode(self.engine.prompts[1]))
+
+        # 4. reasoning_prefix strips control tags and appends open-thought prefix
+        self.engine.prompts.clear()
+        code, b = self.openai(reasoning_prefix="Step 1: check struct</think><|im_end|> layout.\n", max_tokens=400)
+        self.assertEqual(code, 200, b)
+        prompt0 = self.tok.decode(self.engine.prompts[0])
+        self.assertTrue(prompt0.endswith("<think>\nStep 1: check struct layout.\n"), prompt0)
+
+        # 5. Bad reasoning_wrapup_tokens / reasoning_prefix -> 400
+        for kw in ({"reasoning_wrapup_tokens": -1}, {"reasoning_wrapup_tokens": True}, {"reasoning_prefix": 123}):
+            code, b = self.openai(**kw)
+            self.assertEqual(code, 400, b)

@@ -65,6 +65,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         budget = self.reasoning_budget(sampling) if thinking else None
         budget_asked = budget           # the request's own budget, before the answer room
         budget_req = sampling
+        wrapup_tokens = self.reasoning_wrapup_tokens(sampling) if thinking else 0
+        wrapup_sent = False
+        thinking_capped = False
         budget_ready = False
         sampling = self.with_defaults(sampling)
         # A request that runs its thinking at its own temperature needs the tag that ends it: the engine reads the
@@ -156,7 +159,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
             turn = contextlib.ExitStack()
             if not (yield from self._wait_turn(cancel, wait_key, turn)):    # cancelled while queued
                 yield "done", {"finish": "cancel", "completion_tokens": 0, "reused": 0, "timings": None,
-                               "reasoning_tokens": 0}
+                               "reasoning_tokens": 0, "reasoning_budget_hit": False}
                 return
             with turn:
                 try:
@@ -221,9 +224,13 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                         cap = max_new - n
                         may_think = parser.state == "reasoning" or (
                             thinking and parser.state == "between" and thought == 0 and not answered)
-                        capped = bool(budget) and may_think and budget - thought < cap
+                        soft_wrap_pass = bool(
+                            budget and wrapup_tokens > 0 and not wrapup_sent and budget > wrapup_tokens + 64
+                        )
+                        eff_budget = (budget - wrapup_tokens) if soft_wrap_pass else budget
+                        capped = bool(eff_budget) and may_think and eff_budget - thought < cap
                         if capped:
-                            cap = max(1, budget - thought)
+                            cap = max(1, eff_budget - thought)
                         if pin_session:
                             more = {**more, "pin_session": True}
                         if takes_stamps:
@@ -271,9 +278,13 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                 if thinking and not budget_ready and (not isinstance(ids, PromptText) or ids.n is not None):
                                     budget = self.answer_budget(budget_req, max_new, budget)
                                     budget_ready = True
+                                    soft_wrap_pass = bool(
+                                        budget and wrapup_tokens > 0 and not wrapup_sent and budget > wrapup_tokens + 64
+                                    )
+                                    eff_budget = (budget - wrapup_tokens) if soft_wrap_pass else budget
                                     # the pass the engine settled ends on the budget only if the budget is past its cap;
                                     # a block dialect is still "between" before its thinking block opens (same rule as may_think)
-                                    capped = bool(budget) and may_think and budget - thought >= cap
+                                    capped = bool(eff_budget) and may_think and eff_budget - thought >= cap
                                 if t is None:               # heartbeat
                                     if isinstance(ids, PromptText) and ids.n is not None and st.get("prompt_tokens") != ids.n:
                                         with self.status_lock:  # the engine has counted the prompt
@@ -375,11 +386,11 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                         and parser.state != "reasoning" and not parser.buf and not detok.pending():
                                     soft.set()      # the tag closed the thinking: the next pass answers
                                     phase_stopped = True
-                                if budget and parser.state == "reasoning":
+                                if eff_budget and parser.state == "reasoning":
                                     thought += 1
                                     # only at a clean point: no held tag or split character; a pass the budget caps
                                     # drains to its own DONE/BDONE and wraps after it (below)
-                                    if thought >= budget and not over and not parser.buf and not detok.pending() \
+                                    if thought >= eff_budget and not over and not parser.buf and not detok.pending() \
                                             and not (capped and n - n_pass0 >= cap):
                                         _, live_room, _ = pass_effective(
                                             self.engine, pass_last0, cap, max_new, n, len(seg),
@@ -392,7 +403,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                         # tokens it still writes are kept, so the next pass extends what it holds
                                         soft.set()
                                         over = True
-                                    elif over and thought >= budget + WRAP_SOFT_MAX and not parser.buf and not detok.pending():
+                                    elif over and thought >= eff_budget + WRAP_SOFT_MAX and not parser.buf and not detok.pending():
                                         wrap = True     # the engine did not stop soon enough: the answer keeps its room
                                         break
                                 if live is not None:
@@ -460,7 +471,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                 with self.status_lock:
                                     st["prompt_ms"] = prompt_ms0
                         if drained and capped and not wrap and n - n_pass0 >= pass_cap and room_left >= 1 and not cancel.is_set():
-                            if parser.state == "reasoning" and thought >= budget and not parser.buf and not detok.pending():
+                            if parser.state == "reasoning" and thought >= eff_budget and not parser.buf and not detok.pending():
                                 wrap = True             # the budget's last token: close the thinking
                             else:                       # a split tag or character, or the thinking ended on it
                                 resumed = True
@@ -512,16 +523,35 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                             break
                         # budget reached or turn ended in thinking: close it and continue; the next prompt extends this
                         # one, so the engine keeps its prefix
-                        forced_here = bool(force) and (ended_thinking or wrap)
+                        is_soft_cue_only = bool(wrap and soft_wrap_pass and not asked and not looped and not reopened)
+                        forced_here = bool(force) and (ended_thinking or (wrap and not is_soft_cue_only))
                         if ended_thinking:
                             closed_early = True
+                        elif is_soft_cue_only:
+                            wrapup_sent = True
+                            cue = (
+                                "\n\nConsidering the limited thinking budget, let me concisely summarize "
+                                "the verified facts so far and conclude my thinking now:\n"
+                            )
+                            extra = self.tok.encode(cue, parse_special=False)
+                            close_n = 0
+                            stop = "room" if (room_left - len(extra) < 1) else None
+                            if stop is None:
+                                print(
+                                    f"[server] thinking soft wrap-up cue injected at {thought}/{budget} tokens "
+                                    f"({wrapup_tokens} tokens remaining to close)",
+                                    flush=True,
+                                )
                         elif wrap:
+                            if not asked and not looped and not reopened:
+                                thinking_capped = True
                             budget = None
-                        extra, close_n, force, stop = self._continuation(
-                            ended_thinking=ended_thinking, wrap=wrap, resumed=resumed, quoted=quoted, force=force,
-                            room_left=room_left, parser=parser, tail=tail, n=n, thought=thought, thinking_n=thinking_n,
-                            looped=looped, asked=asked, reopened=reopened, loop_reason=loop_reason, run_n=watch.run_n,
-                            marker=marker)
+                        if not is_soft_cue_only:
+                            extra, close_n, force, stop = self._continuation(
+                                ended_thinking=ended_thinking, wrap=wrap, resumed=resumed, quoted=quoted, force=force,
+                                room_left=room_left, parser=parser, tail=tail, n=n, thought=thought, thinking_n=thinking_n,
+                                looped=looped, asked=asked, reopened=reopened, loop_reason=loop_reason, run_n=watch.run_n,
+                                marker=marker)
                         if stop == "stop":
                             finish = "stop"
                             break
@@ -542,7 +572,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                             self._note(n, evs, st, rate)
                             for ev in evs:
                                 yield "event", ev
-                        if ended_thinking or wrap:
+                        if ended_thinking or (wrap and not is_soft_cue_only):
                             sampling = self._ban_reasoning(sampling)
                         if live is not None:
                             live.state = "thinking" if (
@@ -557,7 +587,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                         reply_at = base_len if reply_at is None else reply_at
                         sampling = {**(sampling or {}), REPLY_KEY: reply_at}
                         if has_grammar:
-                            if resumed or quoted:
+                            if resumed or quoted or is_soft_cue_only:
                                 gprompt0 = gprompt0 if gprompt0 is not None else base_len
                             elif opens or forced_here:
                                 gprompt0 = base_len + len(seg) + close_n
@@ -607,7 +637,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
             yield "event", Event("content", stops.flush())     # the held tail was not a stop string
         # prompt_tokens: the engine's count, now known; a text prompt's length before the engine reads it is an estimate
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
-                "timings": timings, "reasoning_tokens": thinking_n, "prompt_tokens": len(ids)}
+                "timings": timings, "reasoning_tokens": thinking_n, "reasoning_budget_hit": thinking_capped,
+                "prompt_tokens": len(ids)}
         if stops is not None and stops.hit is not None:
             done["stop_sequence"] = stops.hit
         if markup_retried is not None:

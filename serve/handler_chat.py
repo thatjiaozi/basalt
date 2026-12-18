@@ -44,6 +44,8 @@ class ChatRoutes:
         req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
             tools, req.get("tool_choice"), req.get("tools"), req.get("response_format")))
         self.svc.reasoning_budget(req)                         # a bad value is a 400 before streaming
+        self.svc.reasoning_wrapup_tokens(req)                  # likewise a bad wrapup window
+        r_pref = self.svc.reasoning_prefix(req)                # likewise a bad reasoning_prefix
         stop_strings(req)                                 # likewise a bad stop
         self._open_live("chatcmpl-" + uuid.uuid4().hex[:24], req)
         req[LOGPROBS_KEY] = checked_logprobs(req)         # and a bad logprobs / top_logprobs
@@ -51,7 +53,7 @@ class ChatRoutes:
         self.svc.load()
         req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
         ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
-                                             image_access=self._image_access())
+                                             image_access=self._image_access(), reasoning_prefix=r_pref)
         _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
         cancel = self._client_cancel()
         chunks = primed(self.svc.monitor.capture(

@@ -147,7 +147,7 @@ class ServicePrompt:
             return kwargs
         return {**kwargs, **effort_kwargs(self.reasoning_effort)}
 
-    def encode_prompt(self, messages, tools, kwargs, videos=None, force=None) -> list[int]:
+    def encode_prompt(self, messages, tools, kwargs, videos=None, force=None, reasoning_prefix: str = "") -> list[int]:
         """The rendered, tokenized prompt (see render_text). `videos`: the text standing for each video in prompt order,
         put in place of the template's marker before the prompt is tokenized, so its timestamps are tokenized with the
         text around them as the reference processor's are. `force` (frontend.forced_call): with thinking off, the
@@ -156,6 +156,9 @@ class ServicePrompt:
         prompt, plain, cuts = self.render_text(messages, tools, kwargs)
         if videos is not None:
             prompt, plain, cuts = self._splice_videos(prompt, plain, cuts, videos)
+        if reasoning_prefix and self.thinking_on(kwargs):
+            plain = [*plain, (len(prompt), len(prompt) + len(reasoning_prefix))]
+            prompt = prompt + reasoning_prefix
         if not plain and not cuts:
             ids = self.tok.encode(prompt, parse_special=True)
         else:
@@ -219,7 +222,7 @@ class ServicePrompt:
         if not state.startswith("on"):
             _refuse_images("this server cannot read video: " + state[4:].strip())
 
-    def prepare(self, messages, tools, kwargs, max_new=None, force=None, image_access=None):
+    def prepare(self, messages, tools, kwargs, max_new=None, force=None, image_access=None, reasoning_prefix: str = ""):
         """Return (ids, thinking, max_new); an unset or non-positive max_new means the rest of the context.
         `force` (frontend.forced_call): the opening of the call the reply must make.  Without thinking it ends the
         prompt; with thinking, run() writes it once the thinking is over.  `image_access`: what this request's
@@ -227,17 +230,22 @@ class ServicePrompt:
         self.embeddings.path = None
         kwargs = self.thinking_kwargs(kwargs)
         try:
-            return self._prepare(messages, tools, kwargs, max_new, force, image_access or self.image_sources)
+            return self._prepare(messages, tools, kwargs, max_new, force, image_access or self.image_sources,
+                                 reasoning_prefix=reasoning_prefix)
         except BaseException:
             if self.embeddings.path:
                 Path(self.embeddings.path).unlink(missing_ok=True)
                 self.embeddings.path = None
             raise
 
-    def _prepare_text(self, messages, tools, kwargs, max_new, force):
+    def _prepare_text(self, messages, tools, kwargs, max_new, force, reasoning_prefix: str = ""):
         """The text path: the engine tokenizes, so the server sends the rendered prompt as it is and settles the
         answer cap with the engine (clip: cut to the room the context leaves)."""
+        thinking_on = self.thinking_on(kwargs)
         text, plain, cuts = self.render_text(messages, tools, kwargs)
+        if reasoning_prefix and thinking_on:
+            plain = [*plain, (len(text), len(text) + len(reasoning_prefix))]
+            text = text + reasoning_prefix
         tail = self.dialect.nothink_lead + force if force and kwargs.get("enable_thinking", True) is False else ""
         ctx = self.engine.max_context
         if ctx <= 0:
@@ -251,7 +259,7 @@ class ServicePrompt:
             max_new = ctx - CTX_SLACK
         prompt = PromptText(self.tok, text + tail, plain, tail, clip=unset or self.fit_max_tokens, cuts=cuts)
         prompt.max_new = max_new
-        return prompt, self.thinking_on(kwargs), max_new
+        return prompt, thinking_on, max_new
 
     def _check_images(self, messages, images) -> None:
         """Refuse, before rendering, a request whose images cannot reach the prompt."""
@@ -272,14 +280,14 @@ class ServicePrompt:
                 Path(self.embeddings.path).unlink(missing_ok=True)
                 self.embeddings.path = None
 
-    def _prepare(self, messages, tools, kwargs, max_new, force, image_access):
+    def _prepare(self, messages, tools, kwargs, max_new, force, image_access, reasoning_prefix: str = ""):
         media = media_of(messages)
         if not media and getattr(self.engine, "takes_text", False):
-            return self._prepare_text(messages, tools, kwargs, max_new, force)
-        ids = self._prompt_ids(messages, tools, kwargs, force, image_access, media)
+            return self._prepare_text(messages, tools, kwargs, max_new, force, reasoning_prefix=reasoning_prefix)
+        ids = self._prompt_ids(messages, tools, kwargs, force, image_access, media, reasoning_prefix=reasoning_prefix)
         return self._fit(ids, kwargs, max_new)
 
-    def _prompt_ids(self, messages, tools, kwargs, force, image_access, media):
+    def _prompt_ids(self, messages, tools, kwargs, force, image_access, media, reasoning_prefix: str = ""):
         images = [item["source"] for item in media if item["type"] == "image"]
         videos = [item for item in media if item["type"] == "video"]
         if images:
@@ -291,7 +299,7 @@ class ServicePrompt:
             results = self._encode_media(media, images, videos, image_access)
             # each video's marker becomes its groups' text before the prompt is tokenized
             spliced = [self.dialect.video_text(r.times, r.rows) for r in results if not isinstance(r, int)] if videos else None
-        ids = self.encode_prompt(messages, tools, kwargs, spliced, force)
+        ids = self.encode_prompt(messages, tools, kwargs, spliced, force, reasoning_prefix=reasoning_prefix)
         if images:
             ids = self._expand_images(ids, [r for r in results if isinstance(r, int)])
         return ids
